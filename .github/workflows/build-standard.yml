@@ -1,0 +1,68 @@
+name: Build Standard x64
+
+on:
+  push:
+    branches: ['master']
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build_x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build TrafficMonitor (Release | x64)
+        run: msbuild TrafficMonitor.sln -m -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=v143
+
+      - name: Package Standard x64 release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = 'Bin/x64/Release'
+          $stageDir = 'staging'
+          if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          Copy-Item "$outDir/TrafficMonitor.exe" -Destination $stageDir
+          Copy-Item "$outDir/OpenHardwareMonitorApi.dll" -Destination $stageDir
+
+          $lhmFromOut = "$outDir/LibreHardwareMonitorLib.dll"
+          $lhmFromSrc = 'OpenHardwareMonitorApi/LibreHardwareMonitorLib.dll'
+          if (Test-Path $lhmFromOut) {
+            Copy-Item $lhmFromOut -Destination $stageDir
+          } elseif (Test-Path $lhmFromSrc) {
+            Copy-Item $lhmFromSrc -Destination $stageDir
+          } else {
+            throw 'LibreHardwareMonitorLib.dll not found'
+          }
+
+          Copy-Item 'TrafficMonitor/skins' -Destination "$stageDir/skins" -Recurse
+          Copy-Item 'TrafficMonitor/language' -Destination "$stageDir/language" -Recurse
+
+          foreach ($req in @('TrafficMonitor.exe', 'OpenHardwareMonitorApi.dll', 'LibreHardwareMonitorLib.dll')) {
+            if (-not (Test-Path "$stageDir/$req")) {
+              throw "Missing required build output: $req"
+            }
+          }
+
+          Compress-Archive -Path "$stageDir/*" -DestinationPath 'TrafficMonitor_x64.zip' -Force
+
+      - name: Upload x64 zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Standard-x64
+          path: TrafficMonitor_x64.zip
+
+      - name: Upload pdb files
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Standard-x64-pdb
+          path: |
+            Bin/x64/Release/TrafficMonitor.pdb
+            Bin/x64/Release/OpenHardwareMonitorApi.pdb
