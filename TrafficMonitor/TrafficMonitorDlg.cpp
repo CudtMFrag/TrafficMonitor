@@ -1418,7 +1418,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
 
     if (rtn == ERROR_INSUFFICIENT_BUFFER)
     {
-        IniConnection();
+        InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
         CString info = CCommon::LoadText(IDS_INSUFFICIENT_BUFFER);
         info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt));
         CCommon::WriteLog(info, theApp.m_log_path.c_str());
@@ -1440,12 +1440,15 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt + 1));
                 CCommon::WriteLog(info, theApp.m_log_path.c_str());
             }
-            IniConnection();
+            InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
             last_interface_num = interface_num;
         }
 
         string descr;
-        descr = (const char*)GetConnectIfTable(m_connection_selected).bDescr;
+        {
+            CSingleLock sync(&m_conn_critical, TRUE);
+            descr = (const char*)GetConnectIfTable(m_connection_selected).bDescr;
+        }
         if (descr != theApp.m_cfg_data.m_connection_name)
         {
             //写入额外的调试信息
@@ -1460,7 +1463,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 CCommon::WriteLog(log_str, (theApp.m_config_dir + L".\\connections.log").c_str());
             }
 
-            IniConnection();
+            InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
             CString info = CCommon::LoadText(IDS_CONNECTION_NOT_MATCH);
             info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt));
             CCommon::WriteLog(info, theApp.m_log_path.c_str());
@@ -1702,6 +1705,9 @@ void CTrafficMonitorDlg::OnTimer(UINT_PTR nIDEvent)
     if (nIDEvent == MAIN_TIMER)
     {
         m_timer_cnt++;
+        //监控线程检测到连接变化时只设置标志，由主线程执行重新初始化
+        if (InterlockedExchange(&m_ini_connection_pending, 0) != 0)
+            IniConnection();
         if (m_first_start)      //这个if语句在程序启动后1秒执行
         {
             //将设置窗口置顶的处理放在这里是用于解决

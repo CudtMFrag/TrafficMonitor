@@ -69,6 +69,7 @@ protected:
     //CRITICAL_SECTION 可重入，因此 IniConnection 内部再调用 GetConnection/AutoSelect/
     //IniConnectionMenu 等同样加锁的函数是安全的。
     CCriticalSection m_conn_critical;
+    LONG m_ini_connection_pending{ 0 }; //监控线程请求主线程重新初始化连接的标志（IniConnection只能在主线程中调用）
     unsigned __int64 m_in_bytes{};        //当前已接收的字节数
     unsigned __int64 m_out_bytes{};   //当前已发送的字节数
     unsigned __int64 m_last_in_bytes{}; //上次已接收的字节数
