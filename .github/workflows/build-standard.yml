@@ -18,7 +18,60 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Build TrafficMonitor (Release | x64)
-        run: msbuild TrafficMonitor.sln -m -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=v143
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = if (Test-Path $vswhere) {
+            & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+          }
+          if (-not $vsPath) {
+            $vsPath = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Directory -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue } |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $vsPath) { throw 'Visual Studio installation not found' }
+          Write-Host "VS Path: $vsPath"
+
+          function Find-MfcToolset([string]$Root) {
+            $headers = Get-ChildItem -Path "$Root\VC\Tools\MSVC\*\atlmfc\include\afxres.h" -ErrorAction SilentlyContinue |
+              Sort-Object { [version]($_.Directory.Parent.Parent.Name) } -Descending
+            foreach ($h in $headers) {
+              $ver = $h.Directory.Parent.Parent.Name
+              $toolset = switch -Wildcard ($ver) {
+                '14.5*' { 'v145' }
+                '14.4*' { 'v143' }
+                '14.3*' { 'v143' }
+                default { $null }
+              }
+              if ($toolset) {
+                return [PSCustomObject]@{ Version = $ver; Toolset = $toolset }
+              }
+            }
+            return $null
+          }
+
+          $mfc = Find-MfcToolset $vsPath
+          if (-not $mfc) {
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+            if (-not (Test-Path $installer)) { throw 'VS Installer setup.exe not found' }
+            Write-Host 'MFC (atlmfc) not preinstalled; installing Microsoft.VisualStudio.Component.VC.ATLMFC...'
+            $proc = Start-Process -FilePath $installer -ArgumentList @(
+              'modify', '--installPath', "`"$vsPath`"",
+              '--add', 'Microsoft.VisualStudio.Component.VC.ATLMFC',
+              '--quiet', '--norestart'
+            ) -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) {
+              throw "VS Installer failed with exit code $($proc.ExitCode)"
+            }
+            $mfc = Find-MfcToolset $vsPath
+            if (-not $mfc) { throw 'MFC libraries still missing after installation' }
+          }
+
+          Write-Host "Using MSVC $($mfc.Version) -> PlatformToolset=$($mfc.Toolset)"
+          msbuild TrafficMonitor.sln -t:TrafficMonitor -m -p:Configuration=Release -p:Platform=x64 "-p:PlatformToolset=$($mfc.Toolset)"
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
 
       - name: Package Standard x64 release
         shell: pwsh
