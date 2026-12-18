@@ -2,44 +2,195 @@
 #include "IniHelper.h"
 #include "Common.h"
 
+namespace
+{
+    bool HasValidIniContent(const string& raw_bytes)
+    {
+        if (raw_bytes.empty())
+            return false;
+        size_t open_pos = raw_bytes.find('[');
+        return open_pos != string::npos && raw_bytes.find(']', open_pos + 1) != string::npos;
+    }
+
+    bool ReadFileBytes(const wstring& file_path, string& out_bytes)
+    {
+        out_bytes.clear();
+        HANDLE hFile = ::CreateFileW(file_path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE)
+            return false;
+
+        LARGE_INTEGER file_size{};
+        if (!::GetFileSizeEx(hFile, &file_size) || file_size.QuadPart < 0 || file_size.QuadPart > 64LL * 1024 * 1024)
+        {
+            ::CloseHandle(hFile);
+            return false;
+        }
+        if (file_size.QuadPart == 0)
+        {
+            ::CloseHandle(hFile);
+            return true;
+        }
+
+        const size_t target_size = static_cast<size_t>(file_size.QuadPart);
+        out_bytes.resize(target_size);
+        size_t total_read = 0;
+        while (total_read < target_size)
+        {
+            DWORD chunk = static_cast<DWORD>((std::min<size_t>)(target_size - total_read, 1024u * 1024u));
+            DWORD bytes_read = 0;
+            if (!::ReadFile(hFile, &out_bytes[total_read], chunk, &bytes_read, nullptr))
+            {
+                ::CloseHandle(hFile);
+                out_bytes.clear();
+                return false;
+            }
+            if (bytes_read == 0)
+                break;
+            total_read += bytes_read;
+        }
+        ::CloseHandle(hFile);
+        out_bytes.resize(total_read);
+        return true;
+    }
+
+    bool GetHardLinkCount(const wstring& file_path, DWORD& out_links)
+    {
+        out_links = 0;
+        HANDLE hFile = ::CreateFileW(file_path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE)
+            return false;
+
+        BY_HANDLE_FILE_INFORMATION info{};
+        BOOL ok = ::GetFileInformationByHandle(hFile, &info);
+        ::CloseHandle(hFile);
+        if (!ok)
+            return false;
+
+        out_links = info.nNumberOfLinks;
+        return true;
+    }
+
+    bool WriteAllToHandle(HANDLE hFile, const char* data, size_t size)
+    {
+        size_t total_written = 0;
+        while (total_written < size)
+        {
+            DWORD chunk = static_cast<DWORD>((std::min<size_t>)(size - total_written, 1024u * 1024u));
+            DWORD bytes_written = 0;
+            if (!::WriteFile(hFile, data + total_written, chunk, &bytes_written, nullptr) || bytes_written == 0)
+                return false;
+            total_written += bytes_written;
+        }
+        return ::FlushFileBuffers(hFile) != FALSE;
+    }
+
+    bool WriteBytesAtomic(const wstring& target_path, const string& data)
+    {
+        wstring tmp_path = target_path + L".tmp";
+        HANDLE hFile = ::CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE)
+            return false;
+
+        bool write_ok = WriteAllToHandle(hFile, data.data(), data.size());
+        ::CloseHandle(hFile);
+        if (!write_ok)
+        {
+            ::DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        if (!::MoveFileExW(tmp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            ::DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool WriteBytesHardlinkSafe(const wstring& file_path, const string& data)
+    {
+        DWORD link_count = 0;
+        if (GetHardLinkCount(file_path, link_count) && link_count > 1)
+        {
+            // Preserve NTFS hardlink inode (e.g. Scoop persist hardlinks) by writing in-place.
+            HANDLE hFile = ::CreateFileW(file_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE)
+                return false;
+
+            bool write_ok = WriteAllToHandle(hFile, data.data(), data.size());
+            ::CloseHandle(hFile);
+            return write_ok;
+        }
+        return WriteBytesAtomic(file_path, data);
+    }
+
+    string NormalizeToCrlf(const string& input)
+    {
+        string result;
+        result.reserve(input.size() + input.size() / 16);
+        for (size_t i = 0; i < input.size(); ++i)
+        {
+            if (input[i] == '\n' && (i == 0 || input[i - 1] != '\r'))
+                result.push_back('\r');
+            result.push_back(input[i]);
+        }
+        return result;
+    }
+}
+
 CIniHelper::CIniHelper(const wstring& file_path, bool force_utf8)
 {
     m_file_path = file_path;
-    ifstream file_stream{ file_path };
-    if (!file_stream.is_open())
-        return;
-    // 获取文件大小
-    file_stream.seekg(0, std::ios::end);
-    size_t file_size = static_cast<size_t>(file_stream.tellg());
-    file_stream.seekg(0, std::ios::beg);
-    // 读取文件内容
-    string ini_str;
-    ini_str.resize(file_size + 1);
-    file_stream.read(&ini_str[0], file_size);
-    // 检查并添加末尾的空行
-    if (!ini_str.empty() && ini_str.back() != L'\n')
-        ini_str.push_back(L'\n');
-    bool is_utf8;
-    if (force_utf8)
+    Load(force_utf8);
+}
+
+bool CIniHelper::Load(bool force_utf8)
+{
+    m_ini_str.clear();
+    if (m_file_path.empty())
+        return false;
+
+    string raw_bytes;
+    bool read_ok = ReadFileBytes(m_file_path, raw_bytes);
+    if (!read_ok || !HasValidIniContent(raw_bytes))
     {
+        string bak_bytes;
+        if (ReadFileBytes(m_file_path + L".bak", bak_bytes) && HasValidIniContent(bak_bytes))
+        {
+            raw_bytes = std::move(bak_bytes);
+            WriteBytesHardlinkSafe(m_file_path, raw_bytes);
+            read_ok = true;
+        }
+        else if (!read_ok)
+        {
+            return false;
+        }
+    }
+
+    bool is_utf8 = force_utf8;
+    size_t offset = 0;
+    if (raw_bytes.size() >= 3 &&
+        static_cast<unsigned char>(raw_bytes[0]) == 0xEF &&
+        static_cast<unsigned char>(raw_bytes[1]) == 0xBB &&
+        static_cast<unsigned char>(raw_bytes[2]) == 0xBF)
+    {
+        //如果有UTF8的BOM，则删除BOM
         is_utf8 = true;
+        offset = 3;
     }
-    else
-    {
-        //判断文件是否是utf8编码
-        if (ini_str.size() >= 3 && ini_str[0] == -17 && ini_str[1] == -69 && ini_str[2] == -65)
-        {
-            //如果有UTF8的BOM，则删除BOM
-            is_utf8 = true;
-            ini_str = ini_str.substr(3);
-        }
-        else
-        {
-            is_utf8 = false;
-        }
-    }
+
     //转换成Unicode
-    m_ini_str = CCommon::StrToUnicode(ini_str.c_str(), is_utf8);
+    m_ini_str = CCommon::StrToUnicode(raw_bytes.c_str() + offset, is_utf8);
+    m_ini_str.erase(std::remove(m_ini_str.begin(), m_ini_str.end(), L'\r'), m_ini_str.end());
+    // 检查并添加末尾的空行
+    if (!m_ini_str.empty() && m_ini_str.back() != L'\n')
+        m_ini_str.push_back(L'\n');
+    return true;
 }
 
 CIniHelper::CIniHelper(UINT id, bool is_utf8)
@@ -267,21 +418,26 @@ bool CIniHelper::Save()
 {
     if (m_file_path.empty())
         return false;
-    ofstream file_stream{ m_file_path };
-    if(file_stream.fail())
-        return false;
-    string ini_str{ CCommon::UnicodeToStr(m_ini_str.c_str(), m_save_as_utf8) };
+
+    string ini_str{ NormalizeToCrlf(CCommon::UnicodeToStr(m_ini_str.c_str(), m_save_as_utf8)) };
+    string output_bytes;
     if (m_save_as_utf8)     //如果以UTF8编码保存，先插入BOM
     {
-        string utf8_bom;
-        utf8_bom.push_back(-17);
-        utf8_bom.push_back(-69);
-        utf8_bom.push_back(-65);
-        file_stream << utf8_bom;
+        output_bytes.reserve(3 + ini_str.size());
+        output_bytes.push_back(static_cast<char>(0xEF));
+        output_bytes.push_back(static_cast<char>(0xBB));
+        output_bytes.push_back(static_cast<char>(0xBF));
+    }
+    output_bytes += ini_str;
+
+    // Before modifying m_file_path, atomically back up existing valid non-empty INI content.
+    string existing_bytes;
+    if (ReadFileBytes(m_file_path, existing_bytes) && HasValidIniContent(existing_bytes))
+    {
+        WriteBytesAtomic(m_file_path + L".bak", existing_bytes);
     }
 
-    file_stream << ini_str;
-    return true;
+    return WriteBytesHardlinkSafe(m_file_path, output_bytes);
 }
 
 void CIniHelper::UnEscapeString(wstring& str)

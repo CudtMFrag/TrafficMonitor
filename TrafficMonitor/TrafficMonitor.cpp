@@ -475,8 +475,18 @@ void CTrafficMonitorApp::LoadGlobalConfig()
     CIniHelper ini{ global_cfg_path };
     m_general_data.portable_mode = ini.GetBool(L"config", L"portable_mode", portable_mode_default);
 
-    //执行一次保存操作，以检查当前目录是否有写入权限
-    m_module_dir_writable = ini.Save();
+    //使用临时探针文件检查当前目录是否有写入权限，避免每次启动重写或截断global_cfg.ini
+    m_module_dir_writable = false;
+    if (!m_module_dir.empty())
+    {
+        wstring probe_path = m_module_dir + L".tm_write_probe_" + std::to_wstring(::GetCurrentProcessId()) + L"_" + std::to_wstring(::GetTickCount64()) + L".tmp";
+        HANDLE hProbe = ::CreateFileW(probe_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE)
+        {
+            ::CloseHandle(hProbe);
+            m_module_dir_writable = true;
+        }
+    }
 
     if (m_module_dir.find(CCommon::GetTemplateDir()) != wstring::npos)      //如果当前路径是在Temp目录下，则强制将数据保存到Appdata
     {

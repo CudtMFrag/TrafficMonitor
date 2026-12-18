@@ -16,6 +16,7 @@ public:
     CIniHelper();
 	~CIniHelper();
 
+    bool Load(bool force_utf8 = false);
     void FromDirectString(const wstring& str_content);
 
 	void SetSaveAsUTF8(bool utf8);
